@@ -1,15 +1,17 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     ffi::{OsStr, OsString},
-    fs::{self, Metadata},
+    fs::{self, Metadata, ReadDir},
     io,
+    ops::{ControlFlow, Range},
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
     process::Command,
+    time::{Duration, Instant},
 };
 
 use clap::ValueEnum;
-use ignore::WalkBuilder;
+use ignore::{IncrementalIgnore, WalkBuilder};
 
 pub type NodeId = usize;
 pub const ROOT: NodeId = 0;
@@ -51,8 +53,17 @@ pub enum Kind {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Sizes {
-    pub allocated: u64,
-    pub apparent: u64,
+    pub allocated: u128,
+    pub apparent: u128,
+}
+
+impl Sizes {
+    fn measured(metadata: &Metadata) -> Self {
+        Self {
+            allocated: u128::from(metadata.blocks()) * 512,
+            apparent: metadata.len().into(),
+        }
+    }
 }
 
 pub struct Node {
@@ -62,6 +73,26 @@ pub struct Node {
     pub kind: Kind,
     pub sizes: Sizes,
     pub shared: bool,
+    unread_dirs: usize,
+}
+
+impl Node {
+    pub fn loading(&self) -> bool {
+        self.unread_dirs != 0
+    }
+}
+
+pub enum Change {
+    Entry {
+        parent: NodeId,
+        name: OsString,
+        kind: Kind,
+        sizes: Sizes,
+        shared: bool,
+    },
+    DirectoryRead(NodeId),
+    Shared(NodeId),
+    Issue(String),
 }
 
 pub struct Tree {
@@ -73,6 +104,16 @@ pub struct Tree {
 }
 
 impl Tree {
+    pub fn new(scope: Scope) -> Self {
+        Self {
+            scope,
+            nodes: Vec::new(),
+            issues: 0,
+            first_issue: None,
+            boundaries: 0,
+        }
+    }
+
     pub fn path(&self, mut id: NodeId) -> PathBuf {
         let mut parts = Vec::new();
         while id != ROOT {
@@ -93,54 +134,75 @@ impl Tree {
         Some(id)
     }
 
-    fn issue(&mut self, error: impl std::fmt::Display) {
-        self.issues += 1;
-        if self.first_issue.is_none() {
-            self.first_issue = Some(error.to_string());
-        }
-    }
-
-    fn add(&mut self, parent: NodeId, name: &OsStr, kind: Kind) -> NodeId {
-        let id = self.nodes.len();
-        self.nodes.push(Node {
-            name: name.to_owned(),
-            parent,
-            children: Vec::new(),
-            kind,
-            sizes: Sizes::default(),
-            shared: false,
-        });
-        if id != ROOT {
-            self.nodes[parent].children.push(id);
-        }
-        if kind == Kind::Boundary {
-            self.boundaries += 1;
-        }
-        id
-    }
-
-    fn finish(&mut self, keep_going: &mut impl FnMut(usize) -> bool) -> bool {
-        // Parents are always inserted before their children.
-        for id in (1..self.nodes.len()).rev() {
-            if id % 4096 == 0 && !keep_going(self.nodes.len()) {
-                return false;
+    pub fn apply(&mut self, changes: impl IntoIterator<Item = Change>) {
+        for change in changes {
+            match change {
+                Change::Entry {
+                    parent,
+                    name,
+                    kind,
+                    sizes,
+                    shared,
+                } => {
+                    let id = self.nodes.len();
+                    self.nodes.push(Node {
+                        name,
+                        parent,
+                        kind,
+                        shared,
+                        children: Vec::new(),
+                        sizes: Sizes::default(),
+                        unread_dirs: 0,
+                    });
+                    if id != ROOT {
+                        self.nodes[parent].children.push(id);
+                    }
+                    self.boundaries += usize::from(kind == Kind::Boundary);
+                    self.update_ancestors(id, |node| {
+                        node.sizes.allocated += sizes.allocated;
+                        node.sizes.apparent += sizes.apparent;
+                        node.unread_dirs += usize::from(kind == Kind::Directory);
+                    });
+                }
+                Change::DirectoryRead(id) => {
+                    self.update_ancestors(id, |node| node.unread_dirs -= 1)
+                }
+                Change::Shared(id) => {
+                    let sizes = self.nodes[id].sizes;
+                    self.nodes[id].shared = true;
+                    self.update_ancestors(id, |node| {
+                        node.sizes.allocated -= sizes.allocated;
+                        node.sizes.apparent -= sizes.apparent;
+                    });
+                }
+                Change::Issue(issue) => {
+                    self.issues += 1;
+                    self.first_issue.get_or_insert(issue);
+                }
             }
-            let node = &self.nodes[id];
-            let (parent, sizes) = (node.parent, node.sizes);
-            let total = &mut self.nodes[parent].sizes;
-            total.allocated = total.allocated.saturating_add(sizes.allocated);
-            total.apparent = total.apparent.saturating_add(sizes.apparent);
         }
-        keep_going(self.nodes.len())
+    }
+
+    fn update_ancestors(&mut self, mut id: NodeId, mut update: impl FnMut(&mut Node)) {
+        loop {
+            let node = &mut self.nodes[id];
+            update(node);
+            if id == ROOT {
+                break;
+            }
+            id = node.parent;
+        }
     }
 }
+
+const SCAN_CHUNK: usize = 128;
 
 pub fn scan(
     root: &Path,
     scope: Scope,
     cross_filesystems: bool,
-    mut keep_going: impl FnMut(usize) -> bool,
-) -> io::Result<Option<Tree>> {
+    mut checkpoint: impl FnMut(&mut Vec<Change>, bool) -> ControlFlow<(), Option<PathBuf>>,
+) -> io::Result<bool> {
     let metadata = fs::symlink_metadata(root)?;
     if !metadata.is_dir() {
         return Err(io::Error::new(
@@ -148,35 +210,311 @@ pub fn scan(
             "Scan root must be a directory",
         ));
     }
-    let mut scan = Scanner {
-        tree: Tree {
-            scope,
-            nodes: Vec::new(),
-            issues: 0,
-            first_issue: None,
-            boundaries: 0,
-        },
+    let git = match scope {
+        Scope::Git | Scope::Tracked => Some(git_paths(root, scope)?),
+        Scope::All | Scope::Ignore => None,
+    };
+    let mut paths: Vec<_> = git
+        .as_deref()
+        .unwrap_or_default()
+        .split(|&byte| byte == 0)
+        .filter(|path| !path.is_empty())
+        .map(|path| Path::new(OsStr::from_bytes(path)))
+        .collect();
+    paths.sort_unstable();
+    paths.dedup();
+
+    let ignore = (scope == Scope::Ignore).then(|| {
+        WalkBuilder::new(root)
+            .standard_filters(false)
+            .parents(true)
+            .git_ignore(true)
+            .git_exclude(true)
+            .git_global(true)
+            .require_git(root.ancestors().any(|path| path.join(".git").exists()))
+            .build_matchers()
+            .pop()
+            .expect("the scan root has an ignore matcher")
+    });
+    let mut scanner = Scanner {
+        root,
         device: (!cross_filesystems).then(|| metadata.dev()),
-        inodes: HashSet::new(),
+        paths: &paths,
+        ignore,
+        inodes: HashMap::new(),
+        next_id: 1,
+        changes: vec![Change::Entry {
+            parent: ROOT,
+            name: OsString::new(),
+            kind: Kind::Directory,
+            sizes: if git.is_some() {
+                Sizes::default()
+            } else {
+                Sizes::measured(&metadata)
+            },
+            shared: false,
+        }],
+        queue: Queue::default(),
     };
-    scan.tree.add(ROOT, OsStr::new(""), Kind::Directory);
-    let complete = match scope {
-        Scope::Git | Scope::Tracked => scan.git(root, &mut keep_going)?,
-        Scope::All | Scope::Ignore => {
-            scan.measure(ROOT, &metadata);
-            scan.walk(root, &mut keep_going)
+    scanner.queue.push(Job {
+        id: ROOT,
+        relative: PathBuf::new(),
+        depth: 0,
+        children: if git.is_some() {
+            Children::Git(0..paths.len())
+        } else {
+            Children::Unopened
+        },
+    });
+
+    loop {
+        let finished = scanner.queue.background.is_empty() && scanner.queue.preferred.is_empty();
+        match checkpoint(&mut scanner.changes, finished) {
+            ControlFlow::Break(()) => return Ok(false),
+            ControlFlow::Continue(Some(priority)) => scanner.queue.prioritize(priority),
+            ControlFlow::Continue(None) => {}
         }
-    };
-    Ok((complete && scan.tree.finish(&mut keep_going)).then_some(scan.tree))
+        let Some(mut job) = scanner.queue.pop() else {
+            return Ok(true);
+        };
+        if scanner.read_chunk(&mut job) {
+            scanner.changes.push(Change::DirectoryRead(job.id));
+        } else {
+            scanner.queue.push(job);
+        }
+    }
 }
 
-struct Scanner {
-    tree: Tree,
+enum Children {
+    Unopened,
+    Files(ReadDir),
+    Git(Range<usize>),
+}
+
+struct Job {
+    id: NodeId,
+    relative: PathBuf,
+    depth: usize,
+    children: Children,
+}
+
+#[derive(Default)]
+struct Queue {
+    background: BTreeMap<(usize, NodeId), Job>,
+    preferred: BTreeMap<(usize, NodeId), Job>,
+    priority: PathBuf,
+}
+
+impl Queue {
+    fn push(&mut self, job: Job) {
+        let queue =
+            if !self.priority.as_os_str().is_empty() && job.relative.starts_with(&self.priority) {
+                &mut self.preferred
+            } else {
+                &mut self.background
+            };
+        queue.insert((job.depth, job.id), job);
+    }
+
+    fn pop(&mut self) -> Option<Job> {
+        self.preferred
+            .pop_first()
+            .or_else(|| self.background.pop_first())
+            .map(|(_, job)| job)
+    }
+
+    fn prioritize(&mut self, path: PathBuf) {
+        if self.priority == path {
+            return;
+        }
+        self.background.append(&mut self.preferred);
+        if !path.as_os_str().is_empty() {
+            self.preferred.extend(
+                self.background
+                    .extract_if(.., |_, job| job.relative.starts_with(&path)),
+            );
+        }
+        self.priority = path;
+    }
+}
+
+struct Scanner<'a> {
+    root: &'a Path,
     device: Option<u64>,
-    inodes: HashSet<(u64, u64)>,
+    paths: &'a [&'a Path],
+    ignore: Option<IncrementalIgnore>,
+    inodes: HashMap<(u64, u64), (PathBuf, NodeId)>,
+    next_id: NodeId,
+    changes: Vec<Change>,
+    queue: Queue,
 }
 
-impl Scanner {
+impl Scanner<'_> {
+    fn read_chunk(&mut self, job: &mut Job) -> bool {
+        if matches!(job.children, Children::Unopened) {
+            let absolute = self.root.join(&job.relative);
+            // A directory can be replaced while it waits in the scan queue.
+            let Some(metadata) = self.metadata(&absolute) else {
+                return true;
+            };
+            if self.kind(&metadata) != Kind::Directory {
+                return true;
+            }
+            match fs::read_dir(&absolute) {
+                Ok(entries) => job.children = Children::Files(entries),
+                Err(error) => {
+                    self.io_issue(&absolute, error);
+                    return true;
+                }
+            }
+        }
+
+        let deadline = Instant::now() + Duration::from_millis(12);
+        for index in 0..SCAN_CHUNK {
+            if index > 0 && Instant::now() >= deadline {
+                return false;
+            }
+            match &mut job.children {
+                Children::Files(entries) => {
+                    let Some(entry) = entries.next() else {
+                        return true;
+                    };
+                    let entry = match entry {
+                        Ok(entry) => entry,
+                        Err(error) => {
+                            self.io_issue(&job.relative, error);
+                            continue;
+                        }
+                    };
+                    let name = entry.file_name();
+                    let relative = job.relative.join(&name);
+                    let metadata = match entry.metadata() {
+                        Ok(metadata) => metadata,
+                        Err(error) => {
+                            self.io_issue(&relative, error);
+                            continue;
+                        }
+                    };
+                    if let Some(ignore) = &mut self.ignore {
+                        let (matched, error) =
+                            ignore.matched_with_errors(&relative, metadata.is_dir());
+                        if let Some(error) = error {
+                            self.changes.push(Change::Issue(error.to_string()));
+                        }
+                        if matched.is_ignore() {
+                            continue;
+                        }
+                    }
+                    self.add(job.id, job.depth, relative, name, metadata, None);
+                }
+                Children::Git(range) => {
+                    let Some(first) = range.next() else {
+                        return true;
+                    };
+                    let listed = self.paths[first];
+                    let name = listed
+                        .strip_prefix(&job.relative)
+                        .expect("Git children share their parent")
+                        .iter()
+                        .next()
+                        .expect("a Git child has a name")
+                        .to_owned();
+                    let relative = job.relative.join(&name);
+                    // Paths sort by components, so all descendants occupy one contiguous range.
+                    let remaining = &self.paths[range.clone()];
+                    let end = if remaining
+                        .first()
+                        .is_some_and(|path| path.starts_with(&relative))
+                    {
+                        range.start + remaining.partition_point(|path| path.starts_with(&relative))
+                    } else {
+                        range.start
+                    };
+                    let direct = listed == relative;
+                    let descendants = (first + usize::from(direct))..end;
+                    range.start = end;
+                    if let Some(metadata) = self.metadata(&self.root.join(&relative))
+                        && (direct || metadata.is_dir())
+                    {
+                        self.add(
+                            job.id,
+                            job.depth,
+                            relative,
+                            name,
+                            metadata,
+                            Some(descendants),
+                        );
+                    }
+                }
+                Children::Unopened => unreachable!(),
+            }
+        }
+        false
+    }
+
+    fn add(
+        &mut self,
+        parent: NodeId,
+        depth: usize,
+        relative: PathBuf,
+        name: OsString,
+        metadata: Metadata,
+        git_descendants: Option<Range<usize>>,
+    ) {
+        let mut kind = self.kind(&metadata);
+        if kind == Kind::Directory && git_descendants.as_ref().is_some_and(Range::is_empty) {
+            kind = Kind::Boundary;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let shared = kind != Kind::Boundary
+            && !metadata.is_dir()
+            && metadata.nlink() > 1
+            && self.shared_link(&relative, &metadata, id);
+        let sizes = if shared
+            || kind == Kind::Boundary
+            || (kind == Kind::Directory && git_descendants.is_some())
+        {
+            Sizes::default()
+        } else {
+            Sizes::measured(&metadata)
+        };
+        self.changes.push(Change::Entry {
+            parent,
+            name,
+            kind,
+            sizes,
+            shared,
+        });
+        if kind == Kind::Directory {
+            self.queue.push(Job {
+                id,
+                relative,
+                depth: depth + 1,
+                children: git_descendants.map_or(Children::Unopened, Children::Git),
+            });
+        }
+    }
+
+    fn shared_link(&mut self, path: &Path, metadata: &Metadata, id: NodeId) -> bool {
+        use std::collections::hash_map::Entry;
+        match self.inodes.entry((metadata.dev(), metadata.ino())) {
+            Entry::Vacant(entry) => {
+                entry.insert((path.to_owned(), id));
+            }
+            Entry::Occupied(mut entry) => {
+                let (first, old_id) = entry.get();
+                if first.as_path() < path {
+                    return true;
+                }
+                // Keep final directory totals independent of which branch the user opened first.
+                self.changes.push(Change::Shared(*old_id));
+                entry.insert((path.to_owned(), id));
+            }
+        }
+        false
+    }
+
     fn kind(&self, metadata: &Metadata) -> Kind {
         if self.device.is_some_and(|device| metadata.dev() != device) {
             Kind::Boundary
@@ -191,187 +529,39 @@ impl Scanner {
         }
     }
 
-    fn measure(&mut self, id: NodeId, metadata: &Metadata) {
-        let node = &mut self.tree.nodes[id];
-        if node.kind == Kind::Boundary {
-            return;
-        }
-        if !metadata.is_dir()
-            && metadata.nlink() > 1
-            && !self.inodes.insert((metadata.dev(), metadata.ino()))
-        {
-            node.shared = true;
-            return;
-        }
-        node.sizes = Sizes {
-            allocated: metadata.blocks().saturating_mul(512),
-            apparent: metadata.len(),
-        };
-    }
-
-    fn walk(&mut self, root: &Path, keep_going: &mut impl FnMut(usize) -> bool) -> bool {
-        let respect_ignore = self.tree.scope == Scope::Ignore;
-        let mut walker = WalkBuilder::new(root);
-        walker
-            .standard_filters(false)
-            .parents(respect_ignore)
-            .git_ignore(respect_ignore)
-            .git_exclude(respect_ignore)
-            .git_global(respect_ignore)
-            .require_git(respect_ignore && root.ancestors().any(|path| path.join(".git").exists()))
-            .same_file_system(self.device.is_some())
-            .sort_by_file_name(OsStr::cmp);
-
-        let mut parents = vec![ROOT];
-        for entry in walker.build() {
-            if !keep_going(self.tree.nodes.len()) {
-                return false;
-            }
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(error) => {
-                    self.walk_issue(&error);
-                    continue;
-                }
-            };
-            if let Some(error) = entry.error() {
-                self.walk_issue(error);
-            }
-            if entry.depth() == 0 {
-                continue;
-            }
-            parents.truncate(entry.depth());
-            if parents.len() != entry.depth() {
-                continue;
-            }
-            let metadata = match entry.metadata() {
-                Ok(metadata) => metadata,
-                Err(error) => {
-                    self.walk_issue(&error);
-                    continue;
-                }
-            };
-            let kind = self.kind(&metadata);
-            let id = self
-                .tree
-                .add(parents[entry.depth() - 1], entry.file_name(), kind);
-            self.measure(id, &metadata);
-            if kind == Kind::Directory {
-                parents.push(id);
-            }
-        }
-        true
-    }
-
-    fn walk_issue(&mut self, error: &ignore::Error) {
-        if !error
-            .io_error()
-            .is_some_and(|error| error.kind() == io::ErrorKind::NotFound)
-        {
-            self.tree.issue(error);
-        }
-    }
-
-    fn git(&mut self, root: &Path, keep_going: &mut impl FnMut(usize) -> bool) -> io::Result<bool> {
-        let mut git = Command::new("git");
-        git.current_dir(root).args(["ls-files", "-z", "--cached"]);
-        if self.tree.scope == Scope::Git {
-            git.args(["--others", "--exclude-standard"]);
-        }
-        let output = git.output().map_err(|error| {
-            io::Error::new(error.kind(), format!("Could not run git ls-files: {error}"))
-        })?;
-        if !output.status.success() {
-            return Err(io::Error::other(
-                String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-            ));
-        }
-        if !keep_going(0) {
-            return Ok(false);
-        }
-        let mut paths: Vec<_> = output
-            .stdout
-            .split(|&byte| byte == 0)
-            .filter(|path| !path.is_empty())
-            .map(|path| Path::new(OsStr::from_bytes(path)))
-            .collect();
-        paths.sort_unstable();
-        paths.dedup();
-        let mut dirs = HashMap::from([(PathBuf::new(), Some(ROOT))]);
-        let mut paths = paths.into_iter().peekable();
-        while let Some(path) = paths.next() {
-            if !keep_going(self.tree.nodes.len()) {
-                return Ok(false);
-            }
-            let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-                continue;
-            };
-            let Some(parent) = self.git_parent(root, parent, &mut dirs) else {
-                continue;
-            };
-            if let Some(metadata) = self.git_metadata(root, path) {
-                // A directory from ls-files is a boundary, such as a submodule.
-                let kind = if metadata.is_dir() {
-                    // A tracked file replaced by a directory can also have untracked children.
-                    if paths.peek().is_some_and(|next| next.starts_with(path)) {
-                        continue;
-                    }
-                    Kind::Boundary
-                } else {
-                    self.kind(&metadata)
-                };
-                let id = self.tree.add(parent, name, kind);
-                self.measure(id, &metadata);
-            }
-        }
-        Ok(true)
-    }
-
-    fn git_parent(
-        &mut self,
-        root: &Path,
-        path: &Path,
-        dirs: &mut HashMap<PathBuf, Option<NodeId>>,
-    ) -> Option<NodeId> {
-        let mut unknown = Vec::new();
-        let mut ancestor = path;
-        let mut id = loop {
-            if let Some(&id) = dirs.get(ancestor) {
-                break id;
-            }
-            unknown.push(ancestor);
-            ancestor = ancestor.parent()?;
-        };
-        for dir in unknown.into_iter().rev() {
-            id = id.and_then(|parent| {
-                let metadata = self.git_metadata(root, dir)?;
-                let kind = self.kind(&metadata);
-                match kind {
-                    Kind::Directory => Some(self.tree.add(parent, dir.file_name()?, kind)),
-                    Kind::Boundary => {
-                        self.tree.add(parent, dir.file_name()?, kind);
-                        None
-                    }
-                    // A tracked directory path may have been replaced by a symlink.
-                    _ => None,
-                }
-            });
-            dirs.insert(dir.to_owned(), id);
-        }
-        id
-    }
-
-    fn git_metadata(&mut self, root: &Path, path: &Path) -> Option<Metadata> {
-        match fs::symlink_metadata(root.join(path)) {
+    fn metadata(&mut self, path: &Path) -> Option<Metadata> {
+        match fs::symlink_metadata(path) {
             Ok(metadata) => Some(metadata),
             Err(error) => {
-                if error.kind() != io::ErrorKind::NotFound {
-                    self.tree.issue(format_args!("{}: {error}", path.display()));
-                }
+                self.io_issue(path, error);
                 None
             }
         }
     }
+
+    fn io_issue(&mut self, path: &Path, error: io::Error) {
+        if error.kind() != io::ErrorKind::NotFound {
+            self.changes
+                .push(Change::Issue(format!("{}: {error}", path.display())));
+        }
+    }
+}
+
+fn git_paths(root: &Path, scope: Scope) -> io::Result<Vec<u8>> {
+    let mut git = Command::new("git");
+    git.current_dir(root).args(["ls-files", "-z", "--cached"]);
+    if scope == Scope::Git {
+        git.args(["--others", "--exclude-standard"]);
+    }
+    let output = git.output().map_err(|error| {
+        io::Error::new(error.kind(), format!("Could not run git ls-files: {error}"))
+    })?;
+    if !output.status.success() {
+        return Err(io::Error::other(
+            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        ));
+    }
+    Ok(output.stdout)
 }
 
 #[cfg(test)]

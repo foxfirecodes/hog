@@ -1,0 +1,14 @@
+[settings]
+experimental = true
+
+[tools]
+rust = "1.100.1"
+
+[deps.cargo]
+description = "Fetch the locked Cargo dependencies"
+sources = ["Cargo.toml", "Cargo.lock"]
+run = "cargo fetch --locked"
+
+[tasks.build]
+description = "Build the native release binary for Devplay"
+run = "cargo build --release --locked"

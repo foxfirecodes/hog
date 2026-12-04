@@ -52,7 +52,14 @@ fn fixture() -> TempDir {
 }
 
 fn scan_tree(root: &Path, scope: Scope) -> Tree {
-    let tree = scan(root, scope, false, |_| true).unwrap().unwrap();
+    let mut tree = Tree::new(scope);
+    assert!(
+        scan(root, scope, false, |changes, _| {
+            tree.apply(changes.drain(..));
+            ControlFlow::Continue(None)
+        })
+        .unwrap()
+    );
     assert_eq!(tree.issues, 0, "{:?}", tree.first_issue);
     tree
 }
@@ -124,7 +131,7 @@ fn allocated_totals_count_sparse_files_and_hard_links_by_disk_usage() {
     assert_eq!(first.sizes.apparent, 8 * 1024 * 1024);
     assert_eq!(
         first.sizes.allocated,
-        sparse.metadata().unwrap().blocks() * 512
+        u128::from(sparse.metadata().unwrap().blocks()) * 512
     );
     assert!(first.sizes.allocated < first.sizes.apparent);
     assert!(second.shared);
@@ -133,19 +140,68 @@ fn allocated_totals_count_sparse_files_and_hard_links_by_disk_usage() {
     assert!(link.children.is_empty());
     assert_eq!(
         tree.nodes[ROOT].sizes.apparent,
-        root.metadata().unwrap().len() + first.sizes.apparent + link.sizes.apparent,
+        u128::from(root.metadata().unwrap().len()) + first.sizes.apparent + link.sizes.apparent,
     );
 }
 
 #[test]
-fn a_superseded_scan_yields_no_snapshot() {
+fn a_superseded_scan_stops_at_the_next_checkpoint() {
     let dir = TempDir::new().unwrap();
     fs::write(dir.path().join("file"), "contents").unwrap();
+    let mut checkpoints = 0;
     assert!(
-        scan(dir.path(), Scope::All, false, |_| false)
-            .unwrap()
-            .is_none()
+        !scan(dir.path(), Scope::All, false, |_, _| {
+            checkpoints += 1;
+            ControlFlow::Break(())
+        })
+        .unwrap()
     );
+    assert_eq!(checkpoints, 1);
+}
+
+#[test]
+fn opening_a_branch_prioritizes_its_descendants_and_then_resumes_the_walk() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    for folder in ["a/deep", "b/deep"] {
+        fs::create_dir_all(root.join(folder)).unwrap();
+    }
+    fs::write(root.join("a/deep/link"), "shared").unwrap();
+    fs::hard_link(root.join("a/deep/link"), root.join("b/deep/link")).unwrap();
+    fs::write(root.join("b/deep/data"), "file contents").unwrap();
+    let mut tree = Tree::new(Scope::All);
+    let mut opened = false;
+    let mut saw_preferred_finish = false;
+    assert!(
+        scan(root, Scope::All, false, |changes, _| {
+            tree.apply(changes.drain(..));
+            if let (Some(a), Some(b)) = (tree.find(Path::new("a")), tree.find(Path::new("b"))) {
+                if !opened {
+                    assert!(tree.nodes[a].loading() && tree.nodes[b].loading());
+                    assert!(tree.nodes[a].children.is_empty() && tree.nodes[b].children.is_empty());
+                    opened = true;
+                    return ControlFlow::Continue(Some("b".into()));
+                }
+                if !tree.nodes[b].loading() && !saw_preferred_finish {
+                    assert!(tree.nodes[a].loading() && tree.nodes[ROOT].loading());
+                    assert!(tree.nodes[a].children.is_empty());
+                    let link = tree.find(Path::new("b/deep/link")).unwrap();
+                    assert_eq!(tree.nodes[link].sizes.apparent, 6);
+                    assert!(tree.nodes[b].sizes.apparent > 13);
+                    saw_preferred_finish = true;
+                }
+            }
+            ControlFlow::Continue(None)
+        })
+        .unwrap()
+    );
+    assert!(opened && saw_preferred_finish);
+    assert!(!tree.nodes[ROOT].loading());
+    let earlier = tree.find(Path::new("a/deep/link")).unwrap();
+    let later = tree.find(Path::new("b/deep/link")).unwrap();
+    assert_eq!(tree.nodes[earlier].sizes.apparent, 6);
+    assert_eq!(tree.nodes[later].sizes.apparent, 0);
+    assert!(tree.nodes[later].shared);
 }
 
 #[test]

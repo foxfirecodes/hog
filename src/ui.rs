@@ -1,4 +1,8 @@
-use std::{borrow::Cow, io, time::Duration};
+use std::{
+    borrow::Cow,
+    io,
+    time::{Duration, Instant},
+};
 
 use crossterm::event::{self, Event, KeyEventKind};
 use ratatui::{
@@ -13,34 +17,44 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::{
     app::{App, Row, node_bytes},
-    scan::{Kind, Scope, Tree},
+    scan::{Kind, ROOT, Scope, Tree},
 };
 
 const ACCENT: Color = Color::Cyan;
 const MUTED: Color = Color::DarkGray;
+const SPINNER: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
 
 pub fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
     let mut redraw = true;
     let mut page = 1;
+    let started = Instant::now();
+    let mut previous_tick = 0;
     loop {
-        if app.update() || redraw {
-            terminal.draw(|frame| page = draw(frame, app))?;
+        let now = Instant::now();
+        let tick = (now.duration_since(started).as_millis() / 90) as usize;
+        if app.update(now) || redraw || (app.scanning && tick != previous_tick) {
+            let spinner = SPINNER[tick % SPINNER.len()];
+            terminal.draw(|frame| page = draw(frame, app, spinner))?;
             redraw = false;
+            previous_tick = tick;
         }
-        let timeout = if app.scanning.is_some() { 50 } else { 250 };
-        if !event::poll(Duration::from_millis(timeout))? {
+        let base_timeout = Duration::from_millis(if app.scanning { 40 } else { 250 });
+        let timeout = app
+            .filter_poll_timeout(Instant::now())
+            .map_or(base_timeout, |filter| base_timeout.min(filter));
+        if !event::poll(timeout)? {
             continue;
         }
         match event::read()? {
             Event::Key(key) if key.kind != KeyEventKind::Release => {
-                if !app.key(key, page) {
+                if !app.key(key, page, Instant::now()) {
                     return Ok(());
                 }
                 redraw = true;
             }
             Event::Resize(..) => redraw = true,
             Event::Paste(text) => {
-                app.paste(&text);
+                app.paste(&text, Instant::now());
                 redraw = true;
             }
             _ => {}
@@ -48,7 +62,7 @@ pub fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
     }
 }
 
-fn draw(frame: &mut Frame<'_>, app: &mut App) -> usize {
+fn draw(frame: &mut Frame<'_>, app: &mut App, spinner: &str) -> usize {
     let [header, body, footer] = Layout::vertical([
         Constraint::Length(2),
         Constraint::Min(0),
@@ -76,7 +90,7 @@ fn draw(frame: &mut Frame<'_>, app: &mut App) -> usize {
             tree.scope.label(),
         );
         second = Line::from(Span::styled(summary, Style::new().fg(ACCENT)));
-        if tree.issues > 0 {
+        if tree.issues > 0 || (tree.nodes[ROOT].loading() && !app.live_tree()) {
             second.spans.push(Span::styled(
                 "  ·  partial scan",
                 Style::new().fg(Color::Yellow),
@@ -93,7 +107,7 @@ fn draw(frame: &mut Frame<'_>, app: &mut App) -> usize {
         {
             let area = Rect::new(body.x, body.y + line as u16, body.width, 1);
             frame.render_widget(
-                row_line(app, tree, *row, index == rows.cursor, body.width),
+                row_line(app, tree, *row, index == rows.cursor, body.width, spinner),
                 area,
             );
         }
@@ -102,19 +116,34 @@ fn draw(frame: &mut Frame<'_>, app: &mut App) -> usize {
                 .filter_prompt()
                 .is_none_or(|(_, _, error)| error.is_none())
         {
-            let message = if app.filtering() {
-                "No matching paths"
+            let message = if app.filter_pending() {
+                "Filtering…"
             } else {
-                "No entries"
+                match (
+                    app.filtering(),
+                    app.live_tree() && tree.nodes[focus].loading(),
+                ) {
+                    (true, true) => "No matching paths yet",
+                    (true, false) => "No matching paths",
+                    (false, true) => "Loading directory…",
+                    (false, false) => "No entries",
+                }
             };
             frame.render_widget(Paragraph::new(message).style(Style::new().fg(MUTED)), body);
         }
     }
-    if let Some(entries) = app.scanning {
-        second.spans.push(Span::styled(
-            format!("  Scanning {} · {entries} entries…", app.scope.label()),
-            Style::new().fg(Color::Yellow),
-        ));
+    if app.scanning {
+        let status = if app.live_tree() {
+            format!(
+                "  ·  {spinner} Scanning · {} entries",
+                app.scanned_entries()
+            )
+        } else {
+            format!("  {spinner} Scanning {}", app.scope.label())
+        };
+        second
+            .spans
+            .push(Span::styled(status, Style::new().fg(Color::Yellow)));
     }
     frame.render_widget(Paragraph::new(vec![first, second]), header);
     draw_footer(frame, app, footer);
@@ -124,7 +153,14 @@ fn draw(frame: &mut Frame<'_>, app: &mut App) -> usize {
     page.max(1)
 }
 
-fn row_line(app: &App, tree: &Tree, row: Row, selected: bool, width: u16) -> Line<'static> {
+fn row_line(
+    app: &App,
+    tree: &Tree,
+    row: Row,
+    selected: bool,
+    width: u16,
+    spinner: &str,
+) -> Line<'static> {
     let width = usize::from(width);
     let node = &tree.nodes[row.id];
     let bytes = node_bytes(tree, row.id, app.apparent);
@@ -164,7 +200,7 @@ fn row_line(app: &App, tree: &Tree, row: Row, selected: bool, width: u16) -> Lin
     let indent = "  ".repeat((row.depth - 1).min(name_width.saturating_sub(6) / 2));
     let (marker, suffix, color) = match node.kind {
         Kind::Directory => {
-            let marker = if node.children.is_empty() {
+            let marker = if node.children.is_empty() && !node.loading() {
                 "  "
             } else if app.filtering() || app.expanded.contains(&row.id) {
                 "▾ "
@@ -178,8 +214,16 @@ fn row_line(app: &App, tree: &Tree, row: Row, selected: bool, width: u16) -> Lin
         Kind::File | Kind::Other => ("  ", "", Color::Reset),
     };
     let shared = if node.shared { " [shared]" } else { "" };
+    let activity = if app.live_tree() && node.loading() {
+        spinner
+    } else {
+        " "
+    };
     let name = node.name.to_string_lossy();
-    let name = format!("{indent}{marker}{}{suffix}{shared}", clean(&name));
+    let name = format!(
+        "{indent}{marker}{activity} {}{suffix}{shared}",
+        clean(&name)
+    );
     let mut spans = vec![
         Span::styled(fit(&name, name_width), Style::new().fg(color)),
         Span::raw(size),
@@ -282,7 +326,7 @@ fn draw_scope_menu(frame: &mut Frame<'_>, selected: usize) {
     );
 }
 
-fn human_bytes(bytes: u64) -> String {
+fn human_bytes(bytes: u128) -> String {
     if bytes < 1024 {
         return format!("{bytes} B");
     }

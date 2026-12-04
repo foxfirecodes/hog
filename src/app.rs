@@ -1,10 +1,11 @@
 use std::{
     collections::HashSet,
     io,
+    ops::ControlFlow,
     os::unix::ffi::OsStrExt,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
         mpsc,
     },
@@ -16,7 +17,10 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use globset::{GlobBuilder, GlobMatcher};
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::scan::{self, Kind, NodeId, ROOT, Scope, Tree};
+use crate::scan::{self, Change, Kind, NodeId, ROOT, Scope, Tree};
+
+const FILTER_DELAY: Duration = Duration::from_millis(160);
+const MATCH_CHUNK: usize = 1024;
 
 #[derive(Clone, Copy)]
 pub struct Row {
@@ -52,13 +56,13 @@ impl Rows {
     }
 }
 
-enum Query<'a> {
-    Text(&'a [u8]),
+enum Query {
+    Text { needle: Vec<u8>, full_path: bool },
     Glob(Box<GlobMatcher>),
 }
 
-impl<'a> Query<'a> {
-    fn parse(input: &'a str) -> Result<Self, globset::Error> {
+impl Query {
+    fn parse(input: &str) -> Result<Self, globset::Error> {
         if let Some(glob) = input.strip_prefix("glob:") {
             let matcher = GlobBuilder::new(glob)
                 .literal_separator(true)
@@ -66,47 +70,59 @@ impl<'a> Query<'a> {
                 .compile_matcher();
             Ok(Self::Glob(Box::new(matcher)))
         } else {
-            Ok(Self::Text(input.as_bytes()))
+            Ok(Self::Text {
+                needle: input.as_bytes().to_vec(),
+                full_path: input.contains('/'),
+            })
         }
     }
 
-    fn matches(&self, path: &Path) -> bool {
+    fn matches(&self, tree: &Tree, id: NodeId) -> bool {
         match self {
-            Self::Glob(matcher) => matcher.is_match(path),
-            Self::Text(text) => {
-                text.is_empty()
-                    || path
-                        .as_os_str()
+            Self::Glob(matcher) => matcher.is_match(tree.path(id)),
+            Self::Text { needle, full_path } => {
+                let path;
+                let name = if *full_path {
+                    path = tree.path(id);
+                    path.as_os_str()
+                } else {
+                    // A match higher in the path has already matched the whole subtree.
+                    &tree.nodes[id].name
+                };
+                needle.is_empty()
+                    || name
                         .as_bytes()
-                        .windows(text.len())
-                        .any(|part| part == *text)
+                        .windows(needle.len())
+                        .any(|part| part == *needle)
             }
         }
     }
 }
 
-fn matching_branches(tree: &Tree, query: &Query<'_>) -> Vec<bool> {
-    let mut visible = vec![false; tree.nodes.len()];
-    let mut path = PathBuf::new();
-    let mut stack = vec![(false, tree.nodes[ROOT].children.iter())];
-    while let Some((matched, children)) = stack.last_mut() {
-        if let Some(&id) = children.next() {
-            let node = &tree.nodes[id];
-            path.push(&node.name);
-            let matched = *matched || query.matches(&path);
-            visible[id] = matched;
-            stack.push((matched, node.children.iter()));
-        } else {
-            stack.pop();
-            path.pop();
+#[derive(Default)]
+struct Matches {
+    subtree: Vec<bool>,
+    visible: Vec<bool>,
+}
+
+impl Matches {
+    fn extend(&mut self, tree: &Tree, query: &Query, end: usize) {
+        let first = self.subtree.len().max(1);
+        self.subtree.resize(end, false);
+        self.visible.resize(end, false);
+        for id in first..end {
+            let parent = tree.nodes[id].parent;
+            let matched = self.subtree[parent] || query.matches(tree, id);
+            self.subtree[id] = matched;
+            if matched {
+                let mut node = id;
+                while node != ROOT && !self.visible[node] {
+                    self.visible[node] = true;
+                    node = tree.nodes[node].parent;
+                }
+            }
         }
     }
-    for id in (1..tree.nodes.len()).rev() {
-        if visible[id] {
-            visible[tree.nodes[id].parent] = true;
-        }
-    }
-    visible
 }
 
 fn browser_rows(
@@ -145,7 +161,7 @@ fn browser_rows(
     items
 }
 
-pub fn node_bytes(tree: &Tree, id: NodeId, apparent: bool) -> u64 {
+pub fn node_bytes(tree: &Tree, id: NodeId, apparent: bool) -> u128 {
     let sizes = tree.nodes[id].sizes;
     if apparent {
         sizes.apparent
@@ -155,12 +171,15 @@ pub fn node_bytes(tree: &Tree, id: NodeId, apparent: bool) -> u64 {
 }
 
 enum ScanEvent {
-    Progress(usize),
-    Done(io::Result<Tree>),
+    Batch(Vec<Change>),
+    Done(io::Result<()>),
 }
+
+type Priority = Arc<Mutex<Option<(u64, PathBuf)>>>;
 
 struct Worker {
     latest: Arc<AtomicU64>,
+    priority: Priority,
     requests: mpsc::Sender<(u64, Scope)>,
     updates: mpsc::Receiver<(u64, ScanEvent)>,
 }
@@ -168,9 +187,11 @@ struct Worker {
 impl Worker {
     fn new(root: PathBuf, cross_filesystems: bool) -> io::Result<Self> {
         let (requests, incoming) = mpsc::channel();
-        let (outgoing, updates) = mpsc::channel();
+        let (outgoing, updates) = mpsc::sync_channel(2);
         let latest = Arc::new(AtomicU64::new(0));
         let requested = Arc::clone(&latest);
+        let priority: Priority = Arc::default();
+        let pending_priority = Arc::clone(&priority);
         thread::Builder::new()
             .name("hog-scan".into())
             .spawn(move || {
@@ -178,20 +199,33 @@ impl Worker {
                     if requested.load(Ordering::Relaxed) != id {
                         continue;
                     }
-                    let mut last_update = Instant::now();
-                    let result = scan::scan(&root, scope, cross_filesystems, |entries| {
-                        if requested.load(Ordering::Relaxed) != id {
-                            return false;
-                        }
-                        if last_update.elapsed() >= Duration::from_millis(100) {
-                            last_update = Instant::now();
-                            return outgoing.send((id, ScanEvent::Progress(entries))).is_ok();
-                        }
-                        true
-                    });
+                    let mut last_update: Option<Instant> = None;
+                    let result =
+                        scan::scan(&root, scope, cross_filesystems, |changes, finished| {
+                            if requested.load(Ordering::Relaxed) != id {
+                                return ControlFlow::Break(());
+                            }
+                            let due = last_update
+                                .is_none_or(|last| last.elapsed() >= Duration::from_millis(65));
+                            if !changes.is_empty() && (finished || due || changes.len() >= 4096) {
+                                last_update = Some(Instant::now());
+                                let batch = ScanEvent::Batch(std::mem::take(changes));
+                                if outgoing.send((id, batch)).is_err() {
+                                    return ControlFlow::Break(());
+                                }
+                            }
+                            let mut pending = pending_priority.lock().unwrap();
+                            let priority = if pending.as_ref().is_some_and(|(scan, _)| *scan == id)
+                            {
+                                pending.take().map(|(_, path)| path)
+                            } else {
+                                None
+                            };
+                            ControlFlow::Continue(priority)
+                        });
                     let result = match result {
-                        Ok(Some(tree)) => Ok(tree),
-                        Ok(None) => continue,
+                        Ok(true) => Ok(()),
+                        Ok(false) => continue,
                         Err(error) => Err(error),
                     };
                     if outgoing.send((id, ScanEvent::Done(result))).is_err() {
@@ -201,14 +235,21 @@ impl Worker {
             })?;
         Ok(Self {
             latest,
+            priority,
             requests,
             updates,
         })
     }
 
-    fn request(&self, scope: Scope) -> bool {
+    fn request(&self, scope: Scope, focus: PathBuf) -> bool {
         let id = self.latest.fetch_add(1, Ordering::Relaxed) + 1;
+        self.prioritize(focus);
         self.requests.send((id, scope)).is_ok()
+    }
+
+    fn prioritize(&self, path: PathBuf) {
+        let id = self.latest.load(Ordering::Relaxed);
+        *self.priority.lock().unwrap() = Some((id, path));
     }
 }
 
@@ -216,9 +257,25 @@ impl Worker {
 struct Filter {
     text: String,
     editing: bool,
+    deadline: Option<Instant>,
     error: Option<String>,
-    visible: Vec<bool>,
+    query: Option<Query>,
+    matches: Matches,
     rows: Rows,
+}
+
+#[derive(Default)]
+struct RestoreView {
+    focus: Option<PathBuf>,
+    selection: Option<PathBuf>,
+    filtered_selection: Option<PathBuf>,
+    expanded: Vec<PathBuf>,
+}
+
+fn resolve(tree: &Tree, pending: &mut Option<PathBuf>) -> Option<NodeId> {
+    let id = tree.find(pending.as_deref()?)?;
+    *pending = None;
+    Some(id)
 }
 
 pub struct App {
@@ -229,8 +286,10 @@ pub struct App {
     pub apparent: bool,
     pub scope: Scope,
     pub scope_menu: Option<usize>,
-    pub scanning: Option<usize>,
+    pub scanning: bool,
     pub scan_error: Option<String>,
+    tree_generation: Option<u64>,
+    restore: RestoreView,
     browse: Rows,
     filter: Filter,
     worker: Worker,
@@ -252,8 +311,10 @@ impl App {
             apparent,
             scope,
             scope_menu: None,
-            scanning: None,
+            scanning: false,
             scan_error: None,
+            tree_generation: None,
+            restore: RestoreView::default(),
             browse: Rows::default(),
             filter: Filter::default(),
             worker,
@@ -264,65 +325,115 @@ impl App {
 
     fn refresh(&mut self) {
         self.scan_error = None;
-        if self.worker.request(self.scope) {
-            self.scanning = Some(0);
+        let focus = self
+            .tree
+            .as_ref()
+            .map_or_else(PathBuf::new, |tree| tree.path(self.focus));
+        if self.worker.request(self.scope, focus) {
+            self.scanning = true;
         } else {
-            self.scanning = None;
+            self.scanning = false;
             self.scan_error = Some("Scan worker stopped".into());
         }
     }
 
-    pub fn update(&mut self) -> bool {
+    pub fn update(&mut self, now: Instant) -> bool {
         let mut changed = false;
-        while let Ok((id, update)) = self.worker.updates.try_recv() {
+        let mut tree_changed = false;
+        for _ in 0..4 {
+            let Ok((id, update)) = self.worker.updates.try_recv() else {
+                break;
+            };
             if id != self.worker.latest.load(Ordering::Relaxed) {
                 continue;
             }
             changed = true;
             match update {
-                ScanEvent::Progress(entries) => self.scanning = Some(entries),
+                ScanEvent::Batch(changes) => {
+                    if self.tree_generation != Some(id) {
+                        self.start_tree(id);
+                    }
+                    self.tree.as_mut().unwrap().apply(changes);
+                    tree_changed = true;
+                }
                 ScanEvent::Done(result) => {
-                    self.scanning = None;
-                    match result {
-                        Ok(tree) => self.replace_tree(tree),
-                        Err(error) => self.scan_error = Some(error.to_string()),
+                    self.scanning = false;
+                    if let Err(error) = result {
+                        self.scan_error = Some(error.to_string());
                     }
                 }
             }
         }
+        if tree_changed {
+            self.update_views();
+        }
+        changed |= self.update_filter(now);
+        if !self.scanning && !self.filter_pending() {
+            self.restore = RestoreView::default();
+        }
         changed
     }
 
-    fn replace_tree(&mut self, tree: Tree) {
-        let mut selection = None;
-        let mut filtered_selection = None;
+    fn start_tree(&mut self, generation: u64) {
         if let Some(old) = &self.tree {
-            selection = self
-                .browse
-                .selected()
-                .and_then(|row| tree.find(&old.path(row.id)));
-            filtered_selection = self
-                .filter
-                .rows
-                .selected()
-                .and_then(|row| tree.find(&old.path(row.id)));
-            let current = old.path(self.focus);
-            self.focus = current
+            self.restore
+                .focus
+                .get_or_insert_with(|| old.path(self.focus));
+            if self.restore.selection.is_none() {
+                self.restore.selection = self.browse.selected().map(|row| old.path(row.id));
+            }
+            if self.restore.filtered_selection.is_none() {
+                self.restore.filtered_selection =
+                    self.filter.rows.selected().map(|row| old.path(row.id));
+            }
+            self.restore
+                .expanded
+                .extend(self.expanded.drain().map(|id| old.path(id)));
+        }
+        self.tree_generation = Some(generation);
+        self.tree = Some(Tree::new(self.scope));
+        self.focus = ROOT;
+        self.browse = Rows::default();
+        self.filter.rows = Rows::default();
+        self.filter.matches = Matches::default();
+    }
+
+    fn update_views(&mut self) {
+        let tree = self.tree.as_ref().unwrap();
+        if let Some(path) = &self.restore.focus {
+            self.focus = path
                 .ancestors()
-                .find_map(|path| {
-                    tree.find(path)
+                .find_map(|parent| {
+                    tree.find(parent)
                         .filter(|&id| tree.nodes[id].kind == Kind::Directory)
                 })
                 .unwrap_or(ROOT);
-            self.expanded = self
-                .expanded
-                .iter()
-                .filter_map(|&id| tree.find(&old.path(id)))
-                .collect();
+            if tree.path(self.focus) == *path {
+                self.restore.focus = None;
+            }
         }
-        self.tree = Some(tree);
+        self.restore.expanded.retain(|path| {
+            if let Some(id) = tree.find(path) {
+                self.expanded.insert(id);
+                false
+            } else {
+                true
+            }
+        });
+        let selection = resolve(tree, &mut self.restore.selection)
+            .or_else(|| self.browse.selected().map(|row| row.id));
         self.rebuild_browser(selection);
-        self.rebuild_filter(filtered_selection);
+    }
+
+    pub fn scanned_entries(&self) -> usize {
+        self.tree
+            .as_ref()
+            .filter(|_| self.live_tree())
+            .map_or(0, |tree| tree.nodes.len().saturating_sub(1))
+    }
+
+    pub fn live_tree(&self) -> bool {
+        self.scanning && self.tree_generation == Some(self.worker.latest.load(Ordering::Relaxed))
     }
 
     fn rebuild_browser(&mut self, selection: Option<NodeId>) {
@@ -332,36 +443,85 @@ impl App {
         }
     }
 
-    fn rebuild_filter(&mut self, selection: Option<NodeId>) {
+    fn filter_edited(&mut self, now: Instant) {
+        self.restore.filtered_selection = None;
         self.filter.error = None;
-        if !self.filtering() {
+        self.filter.query = None;
+        self.filter.matches = Matches::default();
+        self.filter.deadline = self.filtering().then_some(now + FILTER_DELAY);
+        if self.filter.deadline.is_none() {
             self.filter.rows = Rows::default();
-            self.filter.visible.clear();
-        } else if let Some(tree) = &self.tree {
+        }
+    }
+
+    fn update_filter(&mut self, now: Instant) -> bool {
+        let mut changed = false;
+        if let Some(deadline) = self.filter.deadline {
+            if now < deadline {
+                return false;
+            }
+            self.filter.deadline = None;
+            self.filter.rows = Rows::default();
+            changed = true;
             match Query::parse(&self.filter.text) {
-                Ok(query) => {
-                    self.filter.visible = matching_branches(tree, &query);
+                Ok(query) => self.filter.query = Some(query),
+                Err(error) => self.filter.error = Some(error.to_string()),
+            }
+        }
+
+        if let (Some(tree), Some(query)) = (&self.tree, &self.filter.query)
+            && self.filter.matches.visible.len() < tree.nodes.len()
+        {
+            let stop_at = Instant::now() + Duration::from_millis(6);
+            loop {
+                let end = (self.filter.matches.visible.len() + MATCH_CHUNK).min(tree.nodes.len());
+                self.filter.matches.extend(tree, query, end);
+                if end == tree.nodes.len() {
+                    let selection = resolve(tree, &mut self.restore.filtered_selection)
+                        .or_else(|| self.filter.rows.selected().map(|row| row.id));
                     self.sort_filter(selection);
+                    changed = true;
+                    break;
                 }
-                Err(error) => {
-                    self.filter.error = Some(error.to_string());
-                    self.filter.rows = Rows::default();
-                    self.filter.visible.clear();
+                if Instant::now() >= stop_at {
+                    break;
                 }
             }
+        }
+        changed
+    }
+
+    fn filter_has_unmatched_nodes(&self) -> bool {
+        self.filter.query.is_some()
+            && self
+                .tree
+                .as_ref()
+                .is_some_and(|tree| self.filter.matches.visible.len() < tree.nodes.len())
+    }
+
+    pub fn filter_pending(&self) -> bool {
+        self.filter.deadline.is_some() || self.filter_has_unmatched_nodes()
+    }
+
+    pub fn filter_poll_timeout(&self, now: Instant) -> Option<Duration> {
+        if let Some(deadline) = self.filter.deadline {
+            Some(deadline.saturating_duration_since(now))
+        } else {
+            self.filter_has_unmatched_nodes().then_some(Duration::ZERO)
         }
     }
 
     fn sort_filter(&mut self, selection: Option<NodeId>) {
         if let Some(tree) = &self.tree
-            && !self.filter.visible.is_empty()
+            && !self.filter.matches.visible.is_empty()
+            && self.filter.matches.visible.len() == tree.nodes.len()
         {
             let rows = browser_rows(
                 tree,
                 ROOT,
                 self.apparent,
                 &self.expanded,
-                Some(&self.filter.visible),
+                Some(&self.filter.matches.visible),
             );
             self.filter.rows.replace(rows, selection);
         }
@@ -399,17 +559,20 @@ impl App {
         }
     }
 
-    pub fn paste(&mut self, text: &str) {
+    pub fn paste(&mut self, text: &str, now: Instant) {
         if self.filter.editing {
+            let previous_len = self.filter.text.len();
             self.filter
                 .text
                 .extend(text.chars().filter(|ch| !ch.is_control()));
-            self.rebuild_filter(None);
+            if self.filter.text.len() != previous_len {
+                self.filter_edited(now);
+            }
         }
     }
 
     /// Returns false when the app should exit.
-    pub fn key(&mut self, key: KeyEvent, page: usize) -> bool {
+    pub fn key(&mut self, key: KeyEvent, page: usize, now: Instant) -> bool {
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             return false;
         }
@@ -431,20 +594,26 @@ impl App {
         }
         if key.code == KeyCode::Esc && (self.filter.editing || self.filtering()) {
             self.filter = Filter::default();
+            self.restore.filtered_selection = None;
             return true;
         }
         if self.filter.editing {
             match key.code {
-                KeyCode::Enter => self.filter.editing = false,
+                KeyCode::Enter => {
+                    self.filter.editing = false;
+                    if self.filter.deadline.is_some() {
+                        self.filter.deadline = Some(now);
+                    }
+                }
                 KeyCode::Backspace => {
                     if let Some((index, _)) = self.filter.text.grapheme_indices(true).next_back() {
                         self.filter.text.truncate(index);
-                        self.rebuild_filter(None);
+                        self.filter_edited(now);
                     }
                 }
                 KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     self.filter.text.clear();
-                    self.rebuild_filter(None);
+                    self.filter_edited(now);
                 }
                 KeyCode::Char(ch)
                     if !key
@@ -452,7 +621,7 @@ impl App {
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
                 {
                     self.filter.text.push(ch);
-                    self.rebuild_filter(None);
+                    self.filter_edited(now);
                 }
                 _ => self.move_cursor(key.code, page),
             }
@@ -470,7 +639,7 @@ impl App {
                 self.rebuild_browser(self.browse.selected().map(|row| row.id));
                 self.sort_filter(self.filter.rows.selected().map(|row| row.id));
             }
-            KeyCode::Enter => self.focus_selected(),
+            KeyCode::Enter if !self.filter_pending() => self.focus_selected(),
             KeyCode::Right | KeyCode::Char('l') => self.expand(),
             KeyCode::Left | KeyCode::Char('h') => self.collapse(),
             KeyCode::Backspace => self.up_directory(),
@@ -488,6 +657,22 @@ impl App {
     }
 
     fn move_cursor(&mut self, key: KeyCode, page: usize) {
+        if !matches!(
+            key,
+            KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::PageUp
+                | KeyCode::PageDown
+                | KeyCode::Home
+                | KeyCode::End
+        ) {
+            return;
+        }
+        if self.filtering() {
+            self.restore.filtered_selection = None;
+        } else {
+            self.restore.selection = None;
+        }
         let rows = self.rows_mut();
         let last = rows.items.len().saturating_sub(1);
         rows.cursor = match key {
@@ -505,11 +690,15 @@ impl App {
         if !self.filtering()
             && let Some(row) = self.browse.selected()
             && let Some(tree) = &self.tree
-            && !tree.nodes[row.id].children.is_empty()
+            && (tree.nodes[row.id].loading() || !tree.nodes[row.id].children.is_empty())
         {
+            let has_children = !tree.nodes[row.id].children.is_empty();
+            self.restore.focus = None;
+            self.restore.selection = None;
+            self.prioritize(row.id);
             if self.expanded.insert(row.id) {
                 self.rebuild_browser(Some(row.id));
-            } else {
+            } else if has_children {
                 self.move_cursor(KeyCode::Down, 1);
             }
         }
@@ -520,7 +709,10 @@ impl App {
             && let Some(row) = self.browse.selected()
             && let Some(tree) = &self.tree
         {
+            self.restore.focus = None;
+            self.restore.selection = None;
             if self.expanded.remove(&row.id) {
+                self.prioritize(self.focus);
                 self.rebuild_browser(Some(row.id));
             } else if tree.nodes[row.id].parent != self.focus {
                 self.rebuild_browser(Some(tree.nodes[row.id].parent));
@@ -537,6 +729,9 @@ impl App {
         {
             let previous = self.focus;
             self.focus = tree.nodes[previous].parent;
+            self.restore.focus = None;
+            self.restore.selection = None;
+            self.prioritize(self.focus);
             self.rebuild_browser(Some(previous));
         }
     }
@@ -548,21 +743,118 @@ impl App {
             if tree.nodes[row.id].kind == Kind::Directory {
                 self.focus = row.id;
                 self.filter = Filter::default();
+                self.restore.focus = None;
+                self.restore.selection = None;
+                self.restore.filtered_selection = None;
+                self.prioritize(self.focus);
                 self.rebuild_browser(None);
             } else if self.filtering() {
                 self.focus = tree.nodes[row.id].parent;
                 self.filter = Filter::default();
+                self.restore.focus = None;
+                self.restore.selection = None;
+                self.restore.filtered_selection = None;
+                self.prioritize(self.focus);
                 self.rebuild_browser(Some(row.id));
             }
+        }
+    }
+
+    fn prioritize(&self, id: NodeId) {
+        if self.scanning
+            && let Some(tree) = &self.tree
+        {
+            self.worker.prioritize(tree.path(id));
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::{fs, path::Path};
 
     use super::*;
+
+    fn filter_app() -> (tempfile::TempDir, App) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut tree = Tree::new(Scope::All);
+        tree.apply([
+            Change::Entry {
+                parent: ROOT,
+                name: "".into(),
+                kind: Kind::Directory,
+                sizes: Default::default(),
+                shared: false,
+            },
+            Change::Entry {
+                parent: ROOT,
+                name: "archive.tar".into(),
+                kind: Kind::File,
+                sizes: Default::default(),
+                shared: false,
+            },
+            Change::Entry {
+                parent: ROOT,
+                name: "readme.txt".into(),
+                kind: Kind::File,
+                sizes: Default::default(),
+                shared: false,
+            },
+        ]);
+        let mut app = App::new(root.to_owned(), Scope::All, false, false).unwrap();
+        app.tree = Some(tree);
+        app.rebuild_browser(None);
+        (dir, app)
+    }
+
+    fn press(app: &mut App, code: KeyCode, now: Instant) {
+        assert!(app.key(KeyEvent::new(code, KeyModifiers::NONE), 10, now));
+    }
+
+    #[test]
+    fn typing_and_pasting_apply_only_the_query_after_the_last_edit() {
+        let (_dir, mut app) = filter_app();
+        let start = Instant::now();
+        press(&mut app, KeyCode::Char('/'), start);
+        press(&mut app, KeyCode::Char('a'), start);
+        let paste = start + Duration::from_millis(80);
+        app.paste("rchive", paste);
+        assert_eq!(app.filter_poll_timeout(paste), Some(FILTER_DELAY));
+        assert!(!app.update_filter(start + FILTER_DELAY));
+        assert!(app.rows().items.is_empty());
+
+        let due = paste + FILTER_DELAY;
+        assert!(app.update_filter(due));
+        assert!(!app.filter_pending());
+        assert_eq!(app.rows().items.len(), 1);
+        let tree = app.tree.as_ref().unwrap();
+        assert_eq!(
+            tree.path(app.rows().selected().unwrap().id),
+            Path::new("archive.tar")
+        );
+        assert!(!app.update_filter(due));
+    }
+
+    #[test]
+    fn enter_submits_immediately_and_escape_discards_the_pending_query() {
+        let (_dir, mut app) = filter_app();
+        let now = Instant::now();
+        press(&mut app, KeyCode::Char('/'), now);
+        app.paste("archive", now);
+        press(&mut app, KeyCode::Enter, now);
+        assert_eq!(app.filter_poll_timeout(now), Some(Duration::ZERO));
+        assert!(app.update_filter(now));
+        assert_eq!(app.rows().items.len(), 1);
+
+        press(&mut app, KeyCode::Char('/'), now);
+        app.paste("no-match", now);
+        assert_eq!(app.rows().items.len(), 1);
+        press(&mut app, KeyCode::Esc, now);
+        assert!(!app.update_filter(now + FILTER_DELAY));
+        assert!(!app.filter_pending());
+        assert_eq!(app.rows().items.len(), 2);
+    }
 
     #[test]
     fn filters_include_ancestors_and_the_contents_of_matched_directories() {
@@ -572,12 +864,21 @@ mod tests {
         fs::write(root.join("archive/old/disk.iso"), "disk").unwrap();
         fs::write(root.join("archive/readme.txt"), "readme").unwrap();
         fs::write(root.join("elsewhere.txt"), "elsewhere").unwrap();
-        let tree = scan::scan(root, Scope::All, false, |_| true)
+        let query = Query::parse("glob:**/*.iso").unwrap();
+        let mut tree = Tree::new(Scope::All);
+        let mut matches = Matches::default();
+        let mut saw_empty_result = false;
+        assert!(
+            scan::scan(root, Scope::All, false, |changes, _| {
+                tree.apply(changes.drain(..));
+                matches.extend(&tree, &query, tree.nodes.len());
+                saw_empty_result |= !matches.visible.iter().any(|&visible| visible);
+                ControlFlow::Continue(None)
+            })
             .unwrap()
-            .unwrap();
-
-        let visible = matching_branches(&tree, &Query::parse("glob:**/*.iso").unwrap());
-        let rows = browser_rows(&tree, ROOT, true, &HashSet::new(), Some(&visible));
+        );
+        assert!(saw_empty_result);
+        let rows = browser_rows(&tree, ROOT, true, &HashSet::new(), Some(&matches.visible));
         let paths: Vec<_> = rows.iter().map(|row| tree.path(row.id)).collect();
         assert_eq!(
             paths,
@@ -588,8 +889,13 @@ mod tests {
             ]
         );
 
-        let visible = matching_branches(&tree, &Query::parse("glob:archive").unwrap());
-        assert!(visible[tree.find(Path::new("archive/readme.txt")).unwrap()]);
-        assert!(!visible[tree.find(Path::new("elsewhere.txt")).unwrap()]);
+        let mut matches = Matches::default();
+        matches.extend(
+            &tree,
+            &Query::parse("glob:archive").unwrap(),
+            tree.nodes.len(),
+        );
+        assert!(matches.visible[tree.find(Path::new("archive/readme.txt")).unwrap()]);
+        assert!(!matches.visible[tree.find(Path::new("elsewhere.txt")).unwrap()]);
     }
 }
