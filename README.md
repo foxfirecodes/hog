@@ -1,4 +1,4 @@
-![a pig](https://images.unsplash.com/photo-1777602981356-4052bc18dac1?q=80&w=600&h=300&auto=format&fit=crop&ixlib=rb-4.1.0&ixid=NHwxMjA3fDA%3D)
+<img width="1144" height="872" alt="Screenshot 2026-12-04 at 12 15 23" src="https://github.com/user-attachments/assets/f4c9b516-fc81-4468-8f57-4ad172c81eb1" />
 
 # hog
 
@@ -64,7 +64,3 @@ hog
 ```
 
 but wtf am i doing, this readme isn't about devplay. [go check out devplay's repo, you weirdo](https://github.com/foxfirecodes/devplay). you got me rambling! shame on you.
-
----
-
-> *[the very innovative and highly curated header image is definitely not just the first thing my eyes gravitated towards on unsplash when searching for "pig"](https://unsplash.com/photos/a-close-up-of-a-pigs-face-in-a-barn-Wn4cDLAJAIE)*
