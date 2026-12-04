@@ -42,6 +42,11 @@ pub fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
         let timeout = app
             .filter_poll_timeout(Instant::now())
             .map_or(base_timeout, |filter| base_timeout.min(filter));
+        let timeout = if app.search_ready() {
+            Duration::ZERO
+        } else {
+            timeout
+        };
         if !event::poll(timeout)? {
             continue;
         }
@@ -250,25 +255,24 @@ fn draw_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
     if area.is_empty() {
         return;
     }
-    let (message, hints) = if let Some((query, editing, error)) = app.filter_prompt() {
-        let width = usize::from(area.width).saturating_sub(3);
-        let query = if editing { tail(query, width) } else { query };
-        if editing && area.width >= 3 {
-            frame.set_cursor_position((area.x + 2 + query.width() as u16, area.y));
-        }
-        let hints = if editing {
-            "←→ tree   Enter apply   Esc clear   glob:… pattern"
-        } else {
-            "←→ tree   Enter jump   / edit   Esc clear"
-        };
-        let message = if let Some(error) = error.filter(|_| !editing) {
-            format!("/{query} · {error}")
-        } else {
-            format!("/ {query}")
-        };
-        (message, error.filter(|_| editing).unwrap_or(hints))
+    let (message, hints) = if let Some(query) = app.search_prompt() {
+        let message = prompt(frame, area, "/ ", query);
+        (message, "Enter jump   Esc cancel".into())
+    } else if let Some((query, true, error)) = app.filter_prompt() {
+        let message = prompt(frame, area, "Filter ", query);
+        (
+            message,
+            error
+                .unwrap_or("←→ tree   Enter apply   Esc clear   glob:… pattern")
+                .into(),
+        )
     } else {
-        let message = if let Some(error) = &app.scan_error {
+        let mut message = if let Some((query, _, error)) = app.filter_prompt() {
+            match error {
+                Some(error) => format!("Filter {query} · {error}"),
+                None => format!("Filter {query}"),
+            }
+        } else if let Some(error) = &app.scan_error {
             format!("{} · {error}", app.scope.label())
         } else if let Some(tree) = &app.tree
             && let Some(issue) = &tree.first_issue
@@ -281,18 +285,50 @@ fn draw_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
         } else {
             String::new()
         };
-        (
-            message,
-            "←→ tree   Enter focus   / filter   g scope   a size   r refresh   q quit",
-        )
+        let hints = if app.filtering() {
+            "←→ tree   Enter jump   f edit   / search"
+        } else {
+            "←→ tree   Enter focus   f filter   / search   g scope   a size   r refresh   q quit"
+        };
+        let hints = if let Some(query) = app.search_pattern() {
+            let mut search = format!("/ {query}");
+            if let Some(status) = app.search_status() {
+                search = format!("{search} · {status}");
+            }
+            if app.filtering() && !message.is_empty() {
+                let width = usize::from(area.width);
+                let filter_width = message.width().min(width.saturating_sub(3) / 2);
+                message = format!("{} · {search}", fit(&message, filter_width));
+            } else if message.is_empty() {
+                message = search;
+            } else {
+                message = format!("{search} · {message}");
+            }
+            format!("n next   p previous   Esc clear   {hints}")
+        } else if app.filtering() {
+            format!("{hints}   Esc clear")
+        } else {
+            hints.into()
+        };
+        (message, hints)
     };
     frame.render_widget(
         Paragraph::new(vec![
             Line::from(clean(&message).into_owned()),
-            Line::from(clean(hints)).style(Style::new().fg(MUTED)),
+            Line::from(clean(&hints).into_owned()).style(Style::new().fg(MUTED)),
         ]),
         area,
     );
+}
+
+fn prompt(frame: &mut Frame<'_>, area: Rect, prefix: &str, text: &str) -> String {
+    let width = usize::from(area.width);
+    let prefix_width = prefix.width();
+    let text = tail(text, width.saturating_sub(prefix_width + 1));
+    if width > prefix_width {
+        frame.set_cursor_position((area.x + (prefix_width + text.width()) as u16, area.y));
+    }
+    format!("{prefix}{text}")
 }
 
 fn draw_scope_menu(frame: &mut Frame<'_>, selected: usize) {

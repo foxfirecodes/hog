@@ -19,6 +19,9 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::scan::{self, Change, Kind, NodeId, ROOT, Scope, Tree};
 
+mod search;
+use search::{Direction, Jump, Search, Walk};
+
 const FILTER_DELAY: Duration = Duration::from_millis(160);
 const MATCH_CHUNK: usize = 1024;
 
@@ -57,8 +60,35 @@ impl Rows {
 }
 
 enum Query {
-    Text { needle: Vec<u8>, full_path: bool },
+    Text(LiteralPattern),
     Glob(Box<GlobMatcher>),
+}
+
+struct LiteralPattern {
+    text: String,
+    full_path: bool,
+}
+
+impl LiteralPattern {
+    fn new(text: String) -> Self {
+        let full_path = text.contains('/');
+        Self { text, full_path }
+    }
+
+    fn matches(&self, tree: &Tree, id: NodeId) -> bool {
+        let path;
+        let name = if self.full_path {
+            path = tree.path(id);
+            path.as_os_str()
+        } else {
+            &tree.nodes[id].name
+        };
+        contains_literal(name.as_bytes(), self.text.as_bytes())
+    }
+}
+
+fn contains_literal(haystack: &[u8], needle: &[u8]) -> bool {
+    needle.is_empty() || haystack.windows(needle.len()).any(|part| part == needle)
 }
 
 impl Query {
@@ -70,31 +100,14 @@ impl Query {
                 .compile_matcher();
             Ok(Self::Glob(Box::new(matcher)))
         } else {
-            Ok(Self::Text {
-                needle: input.as_bytes().to_vec(),
-                full_path: input.contains('/'),
-            })
+            Ok(Self::Text(LiteralPattern::new(input.to_owned())))
         }
     }
 
     fn matches(&self, tree: &Tree, id: NodeId) -> bool {
         match self {
             Self::Glob(matcher) => matcher.is_match(tree.path(id)),
-            Self::Text { needle, full_path } => {
-                let path;
-                let name = if *full_path {
-                    path = tree.path(id);
-                    path.as_os_str()
-                } else {
-                    // A match higher in the path has already matched the whole subtree.
-                    &tree.nodes[id].name
-                };
-                needle.is_empty()
-                    || name
-                        .as_bytes()
-                        .windows(needle.len())
-                        .any(|part| part == *needle)
-            }
+            Self::Text(pattern) => pattern.matches(tree, id),
         }
     }
 }
@@ -170,13 +183,15 @@ fn browser_rows(tree: &Tree, root: NodeId, apparent: bool, branches: Branches<'_
                 }),
         );
         // Stack order yields the biggest child first and breaks size ties by name.
-        pending[start..].sort_unstable_by(|a, b| {
-            node_bytes(tree, a.id, apparent)
-                .cmp(&node_bytes(tree, b.id, apparent))
-                .then_with(|| tree.nodes[b.id].name.cmp(&tree.nodes[a.id].name))
-        });
+        pending[start..].sort_unstable_by(|a, b| compare_nodes(tree, b.id, a.id, apparent));
     }
     items
+}
+
+fn compare_nodes(tree: &Tree, a: NodeId, b: NodeId, apparent: bool) -> std::cmp::Ordering {
+    node_bytes(tree, b, apparent)
+        .cmp(&node_bytes(tree, a, apparent))
+        .then_with(|| tree.nodes[a].name.cmp(&tree.nodes[b].name))
 }
 
 pub fn node_bytes(tree: &Tree, id: NodeId, apparent: bool) -> u128 {
@@ -323,6 +338,7 @@ pub struct App {
     restore: RestoreView,
     browse: Rows,
     filter: Filter,
+    search: Search,
     worker: Worker,
 }
 
@@ -348,6 +364,7 @@ impl App {
             restore: RestoreView::default(),
             browse: Rows::default(),
             filter: Filter::default(),
+            search: Search::default(),
             worker,
         };
         app.refresh();
@@ -399,6 +416,7 @@ impl App {
             self.update_views();
         }
         changed |= self.update_filter(now);
+        changed |= self.update_search();
         if !self.scanning && !self.filter_pending() {
             self.restore = RestoreView::default();
         }
@@ -430,6 +448,12 @@ impl App {
         self.browse = Rows::default();
         self.filter.rows = Rows::default();
         self.filter.matches = Matches::default();
+        self.search.job = self
+            .search
+            .job
+            .take()
+            .map(|job| Jump::Waiting(job.direction()));
+        self.search.no_match = false;
     }
 
     fn update_views(&mut self) {
@@ -596,6 +620,102 @@ impl App {
         ))
     }
 
+    pub fn search_prompt(&self) -> Option<&str> {
+        self.search.input.as_deref()
+    }
+
+    pub fn search_pattern(&self) -> Option<&str> {
+        self.search.pattern.as_deref()
+    }
+
+    pub fn search_status(&self) -> Option<&'static str> {
+        if self.search.job.is_some() {
+            Some("Searching…")
+        } else {
+            self.search.no_match.then_some("No search matches")
+        }
+    }
+
+    pub fn search_ready(&self) -> bool {
+        self.search.job.is_some() && self.tree.is_some() && !self.filter_pending()
+    }
+
+    fn update_search(&mut self) -> bool {
+        if !self.search_ready() {
+            if !self.scanning && self.tree.is_none() && self.search.job.take().is_some() {
+                self.search.no_match = true;
+                return true;
+            }
+            return false;
+        }
+        let tree = self.tree.as_ref().unwrap();
+        let job = self.search.job.take().unwrap();
+        let branches = self.branches();
+        let root = self.view_root();
+        let mut walk = match job {
+            Jump::Walking(walk) if walk.root() == root => walk,
+            job => Walk::new(
+                tree,
+                root,
+                self.rows().selected().map(|row| row.id),
+                job.direction(),
+                self.apparent,
+                &branches,
+            ),
+        };
+        let stop_at = Instant::now() + Duration::from_millis(6);
+        loop {
+            let Some(id) = walk.step(tree, self.apparent, &branches) else {
+                self.search.no_match = true;
+                return true;
+            };
+            if self.search.matches(&tree.nodes[id]) {
+                self.reveal_match(id);
+                return true;
+            }
+            if Instant::now() >= stop_at {
+                self.search.job = Some(Jump::Walking(walk));
+                return false;
+            }
+        }
+    }
+
+    fn reveal_match(&mut self, id: NodeId) {
+        let filtered = self.filtering();
+        let root = self.view_root();
+        let tree = self.tree.as_ref().unwrap();
+        let parent = tree.nodes[id].parent;
+        let mut ancestor = parent;
+        let mut opened = false;
+        while ancestor != root {
+            opened |= if filtered {
+                self.filter.collapsed.remove(&ancestor)
+            } else {
+                self.expanded.insert(ancestor)
+            };
+            ancestor = tree.nodes[ancestor].parent;
+        }
+        if filtered {
+            self.restore.filtered_selection = None;
+        } else {
+            self.restore.focus = None;
+            self.restore.selection = None;
+        }
+        if opened {
+            self.prioritize(parent);
+            if filtered {
+                self.sort_filter(Some(id));
+            } else {
+                self.rebuild_browser(Some(id));
+            }
+        } else {
+            let rows = self.rows_mut();
+            if let Some(cursor) = rows.items.iter().position(|row| row.id == id) {
+                rows.cursor = cursor;
+            }
+        }
+    }
+
     pub fn view_root(&self) -> NodeId {
         if self.filtering() { ROOT } else { self.focus }
     }
@@ -617,7 +737,9 @@ impl App {
     }
 
     pub fn paste(&mut self, text: &str, now: Instant) {
-        if self.filter.editing {
+        if let Some(input) = &mut self.search.input {
+            input.extend(text.chars().filter(|ch| !ch.is_control()));
+        } else if self.filter.editing {
             let previous_len = self.filter.text.len();
             self.filter
                 .text
@@ -649,45 +771,49 @@ impl App {
             }
             return true;
         }
-        if key.code == KeyCode::Esc && (self.filter.editing || self.filtering()) {
-            self.clear_filter();
+        if !matches!(key.code, KeyCode::Char('n' | 'p')) {
+            self.search.job = None;
+            self.search.no_match = false;
+        }
+        if let Some(input) = &mut self.search.input {
+            match key.code {
+                KeyCode::Esc => self.search.input = None,
+                KeyCode::Enter => self.search.submit(),
+                _ => {
+                    if !edit_pattern(input, key) {
+                        self.navigate_prompt(key.code, page);
+                    }
+                }
+            }
             return true;
         }
         if self.filter.editing {
             match key.code {
-                KeyCode::Right => self.expand(),
-                KeyCode::Left => self.collapse(),
+                KeyCode::Esc => self.clear_filter(),
                 KeyCode::Enter => {
                     self.filter.editing = false;
                     if self.filter.deadline.is_some() {
                         self.filter.deadline = Some(now);
                     }
                 }
-                KeyCode::Backspace => {
-                    if let Some((index, _)) = self.filter.text.grapheme_indices(true).next_back() {
-                        self.filter.text.truncate(index);
+                _ => {
+                    if edit_pattern(&mut self.filter.text, key) {
                         self.filter_edited(now);
+                    } else {
+                        self.navigate_prompt(key.code, page);
                     }
                 }
-                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    self.filter.text.clear();
-                    self.filter_edited(now);
-                }
-                KeyCode::Char(ch)
-                    if !key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                {
-                    self.filter.text.push(ch);
-                    self.filter_edited(now);
-                }
-                _ => self.move_cursor(key.code, page),
             }
             return true;
         }
         match key.code {
             KeyCode::Char('q') => return false,
-            KeyCode::Char('/') => self.filter.editing = true,
+            KeyCode::Esc if self.search.pattern.is_some() => self.search = Search::default(),
+            KeyCode::Esc if self.filtering() => self.clear_filter(),
+            KeyCode::Char('f') => self.filter.editing = true,
+            KeyCode::Char('/') => self.search.edit(),
+            KeyCode::Char('n') => self.search.jump(Direction::Next),
+            KeyCode::Char('p') => self.search.jump(Direction::Previous),
             KeyCode::Char('r') => self.refresh(),
             KeyCode::Char('g') => {
                 self.scope_menu = Scope::ALL.iter().position(|&scope| scope == self.scope)
@@ -708,6 +834,14 @@ impl App {
             _ => self.move_cursor(key.code, page),
         }
         true
+    }
+
+    fn navigate_prompt(&mut self, key: KeyCode, page: usize) {
+        match key {
+            KeyCode::Right => self.expand(),
+            KeyCode::Left => self.collapse(),
+            _ => self.move_cursor(key, page),
+        }
     }
 
     fn choose_scope(&mut self, index: usize) {
@@ -877,6 +1011,31 @@ impl App {
     }
 }
 
+fn edit_pattern(text: &mut String, key: KeyEvent) -> bool {
+    match key.code {
+        KeyCode::Backspace => {
+            if let Some((index, _)) = text.grapheme_indices(true).next_back() {
+                text.truncate(index);
+                return true;
+            }
+            false
+        }
+        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            text.clear();
+            true
+        }
+        KeyCode::Char(ch)
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            text.push(ch);
+            true
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{fs, path::Path};
@@ -924,7 +1083,7 @@ mod tests {
     fn typing_and_pasting_apply_only_the_query_after_the_last_edit() {
         let (_dir, mut app) = filter_app();
         let start = Instant::now();
-        press(&mut app, KeyCode::Char('/'), start);
+        press(&mut app, KeyCode::Char('f'), start);
         press(&mut app, KeyCode::Char('a'), start);
         let paste = start + Duration::from_millis(80);
         app.paste("rchive", paste);
@@ -948,14 +1107,14 @@ mod tests {
     fn enter_submits_immediately_and_escape_discards_the_pending_query() {
         let (_dir, mut app) = filter_app();
         let now = Instant::now();
-        press(&mut app, KeyCode::Char('/'), now);
+        press(&mut app, KeyCode::Char('f'), now);
         app.paste("archive", now);
         press(&mut app, KeyCode::Enter, now);
         assert_eq!(app.filter_poll_timeout(now), Some(Duration::ZERO));
         assert!(app.update_filter(now));
         assert_eq!(app.rows().items.len(), 1);
 
-        press(&mut app, KeyCode::Char('/'), now);
+        press(&mut app, KeyCode::Char('f'), now);
         app.paste("no-match", now);
         assert_eq!(app.rows().items.len(), 1);
         press(&mut app, KeyCode::Esc, now);
@@ -998,7 +1157,7 @@ mod tests {
         press(&mut app, KeyCode::Right, now);
         assert_eq!(app.rows().items.len(), 5);
 
-        press(&mut app, KeyCode::Char('/'), now);
+        press(&mut app, KeyCode::Char('f'), now);
         app.paste("glob:**/*.iso", now);
         assert!(app.update_filter(now + FILTER_DELAY));
         assert_eq!(app.rows().items.len(), 2);
@@ -1076,5 +1235,166 @@ mod tests {
         );
         assert!(matches.visible[tree.find(Path::new("archive/readme.txt")).unwrap()]);
         assert!(!matches.visible[tree.find(Path::new("elsewhere.txt")).unwrap()]);
+    }
+
+    #[test]
+    fn search_wraps_in_the_filtered_view_and_reopens_matching_branches() {
+        let (dir, mut app) = filter_app();
+        for path in [
+            "a/disk-1.iso",
+            "a/disk-ignored.txt",
+            "b/disk-2.iso",
+            "b/music.iso",
+        ] {
+            let path = dir.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let length = if path.ends_with("disk-1.iso") {
+                32 * 1024
+            } else {
+                4
+            };
+            fs::write(path, vec![b'x'; length]).unwrap();
+        }
+        let mut tree = Tree::new(Scope::All);
+        assert!(
+            scan::scan(dir.path(), Scope::All, false, |changes, _| {
+                tree.apply(changes.drain(..));
+                ControlFlow::Continue(None)
+            })
+            .unwrap()
+        );
+        let folder = tree.find(Path::new("b")).unwrap();
+        app.tree = Some(tree);
+        app.rebuild_browser(None);
+        let now = Instant::now();
+
+        press(&mut app, KeyCode::Char('f'), now);
+        app.paste("glob:**/*.iso", now);
+        press(&mut app, KeyCode::Enter, now);
+        assert!(app.update_filter(now));
+        assert_eq!(app.search_pattern(), None);
+
+        press(&mut app, KeyCode::Char('/'), now);
+        app.paste("disk", now);
+        press(&mut app, KeyCode::Enter, now);
+        assert!(app.update_search());
+        let selected_path = |app: &App| {
+            app.tree
+                .as_ref()
+                .unwrap()
+                .path(app.rows().selected().unwrap().id)
+        };
+        assert_eq!(selected_path(&app), Path::new("a/disk-1.iso"));
+        press(&mut app, KeyCode::Char('j'), now);
+        assert_eq!(selected_path(&app), Path::new("b"));
+        press(&mut app, KeyCode::Char('h'), now);
+        assert_eq!(app.branch_open(folder), Some(false));
+
+        for (key, expected) in [
+            ('n', "b/disk-2.iso"),
+            ('n', "a/disk-1.iso"),
+            ('p', "b/disk-2.iso"),
+            ('p', "a/disk-1.iso"),
+        ] {
+            press(&mut app, KeyCode::Char(key), now);
+            assert!(app.update_search());
+            assert_eq!(selected_path(&app), Path::new(expected));
+        }
+        assert_eq!(app.branch_open(folder), Some(true));
+        assert_eq!(
+            app.filter_prompt().map(|(text, _, _)| text),
+            Some("glob:**/*.iso")
+        );
+        assert_eq!(app.search_pattern(), Some("disk"));
+
+        press(&mut app, KeyCode::Esc, now);
+        assert_eq!(app.search_pattern(), None);
+        assert!(app.filtering());
+    }
+
+    #[test]
+    fn search_treats_glob_syntax_as_literal_text() {
+        let (_dir, mut app) = filter_app();
+        app.tree.as_mut().unwrap().apply([Change::Entry {
+            parent: ROOT,
+            name: "glob:[.txt".into(),
+            kind: Kind::File,
+            sizes: Default::default(),
+            shared: false,
+        }]);
+        app.rebuild_browser(None);
+        let now = Instant::now();
+        press(&mut app, KeyCode::Char('/'), now);
+        app.paste("archive", now);
+        assert_eq!(app.search_pattern(), None);
+        press(&mut app, KeyCode::Enter, now);
+        assert!(app.update_search());
+        assert_eq!(app.search_pattern(), Some("archive"));
+        assert_eq!(app.rows().items.len(), 3);
+
+        press(&mut app, KeyCode::Char('/'), now);
+        assert_eq!(app.search_prompt(), Some(""));
+        app.paste("glob:[", now);
+        press(&mut app, KeyCode::Esc, now);
+        assert!(app.search_prompt().is_none());
+        assert_eq!(app.search_pattern(), Some("archive"));
+
+        press(&mut app, KeyCode::Char('/'), now);
+        app.paste("glob:[", now);
+        press(&mut app, KeyCode::Enter, now);
+        assert!(app.update_search());
+        assert_eq!(app.search_pattern(), Some("glob:["));
+        let tree = app.tree.as_ref().unwrap();
+        assert_eq!(
+            tree.path(app.rows().selected().unwrap().id),
+            Path::new("glob:[.txt")
+        );
+    }
+
+    #[test]
+    fn a_trailing_slash_jumps_between_exact_directory_names() {
+        let (dir, mut app) = filter_app();
+        let root = dir.path();
+        for parent in ["first/target", "second/target", "first/target-cache"] {
+            fs::create_dir_all(root.join(parent)).unwrap();
+            fs::write(root.join(parent).join("artifact"), "data").unwrap();
+        }
+        fs::write(root.join("target"), "a regular file").unwrap();
+
+        let mut tree = Tree::new(Scope::All);
+        assert!(
+            scan::scan(root, Scope::All, false, |changes, _| {
+                tree.apply(changes.drain(..));
+                ControlFlow::Continue(None)
+            })
+            .unwrap()
+        );
+        let first = tree.find(Path::new("first")).unwrap();
+        app.tree = Some(tree);
+        app.rebuild_browser(Some(first));
+
+        let now = Instant::now();
+        press(&mut app, KeyCode::Char('/'), now);
+        app.paste("target/", now);
+        for (key, expected) in [
+            (KeyCode::Enter, "first/target"),
+            (KeyCode::Char('n'), "second/target"),
+            (KeyCode::Char('n'), "first/target"),
+            (KeyCode::Char('p'), "second/target"),
+        ] {
+            press(&mut app, key, now);
+            assert!(app.update_search());
+            let tree = app.tree.as_ref().unwrap();
+            assert_eq!(
+                tree.path(app.rows().selected().unwrap().id),
+                Path::new(expected)
+            );
+        }
+
+        press(&mut app, KeyCode::Char('/'), now);
+        app.paste("first/target", now);
+        press(&mut app, KeyCode::Enter, now);
+        assert!(app.update_search());
+        assert_eq!(app.search_status(), Some("No search matches"));
     }
 }

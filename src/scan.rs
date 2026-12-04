@@ -23,9 +23,9 @@ pub enum Scope {
     All,
     /// Filesystem walk with Git ignore rules.
     Ignore,
-    /// Tracked and non-ignored untracked worktree paths.
+    /// Tracked and non-ignored untracked files in the working tree.
     Git,
-    /// Tracked worktree paths only.
+    /// Only tracked files in the working tree.
     Tracked,
 }
 
@@ -36,7 +36,7 @@ impl Scope {
         match self {
             Self::All => "All files",
             Self::Ignore => "Respect ignore rules",
-            Self::Git => "Git worktree",
+            Self::Git => "Git working tree",
             Self::Tracked => "Git tracked",
         }
     }

@@ -21,7 +21,9 @@ ok, there is a *little* more to it. there's a few hotkeys to know (there's hints
  | 
 -|-
 enter|focus a directory (left arrow to get back out)
-/|filter by pattern, literal text or `glob:<glob>`
+f|filter by pattern, literal text or `glob:<glob>`
+/|search names for literal text, e.g. `target/` for directories named `target`
+n / p|jump to the next or previous search match
 g|toggle git scope, lets you filter by gitignore and shit
 a|toggle between allocated and apparent size (cuz your one character test file probably doesn't actually have 4kb of *shit* in it
 r|refresh
