@@ -200,12 +200,10 @@ fn row_line(
     let indent = "  ".repeat((row.depth - 1).min(name_width.saturating_sub(6) / 2));
     let (marker, suffix, color) = match node.kind {
         Kind::Directory => {
-            let marker = if node.children.is_empty() && !node.loading() {
-                "  "
-            } else if app.filtering() || app.expanded.contains(&row.id) {
-                "▾ "
-            } else {
-                "▸ "
+            let marker = match app.branch_open(row.id) {
+                Some(true) => "▾ ",
+                Some(false) => "▸ ",
+                None => "  ",
             };
             (marker, "/", ACCENT)
         }
@@ -259,9 +257,9 @@ fn draw_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
             frame.set_cursor_position((area.x + 2 + query.width() as u16, area.y));
         }
         let hints = if editing {
-            "Enter apply   Esc clear   glob:… pattern"
+            "←→ tree   Enter apply   Esc clear   glob:… pattern"
         } else {
-            "Enter jump   / edit   Esc clear"
+            "←→ tree   Enter jump   / edit   Esc clear"
         };
         let message = if let Some(error) = error.filter(|_| !editing) {
             format!("/{query} · {error}")
