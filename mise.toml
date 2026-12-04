@@ -1,14 +1,15 @@
-[settings]
-experimental = true
-
 [tools]
 rust = "1.100.1"
+zig = "0.17.1"
+"cargo:cargo-zigbuild" = "0.24.1"
 
-[deps.cargo]
-description = "Fetch the locked Cargo dependencies"
-sources = ["Cargo.toml", "Cargo.lock"]
-run = "cargo fetch --locked"
+[tasks.setup]
+description = "Install the four Rust target standard libraries"
+raw = true
+run = "rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-apple-darwin aarch64-apple-darwin"
 
-[tasks.build]
-description = "Build the native release binary for Devplay"
-run = "cargo build --release --locked"
+[tasks.dist]
+description = "Build all four release binaries for DevPlay"
+depends = ["setup"]
+raw = true
+run = "cargo xtask dist"
